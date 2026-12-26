@@ -2,6 +2,5 @@
   "name": "OpenGrowBox",
   "content_in_root": false,
   "homeassistant": "2025.12.5",
-  "country": "all",
   "render_readme": true
 }
