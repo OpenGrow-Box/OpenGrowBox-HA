@@ -646,6 +646,14 @@ DEFAULT_BUFFERS = {
     # VPD Perfection bounds: anticipatory correction buffer
     "vpdPerfectionTempBuffer": 1.5,
     "vpdPerfectionHumBuffer": 3.0,
+    # VPD Perfection/Target: only stop a correction after VPD has crossed back
+    # into the target band by this offset (prevents start/stop oscillation at
+    # the band edge)
+    "vpdStopHysteresis": 0.02,
+    # Closed Environment: keep a device running until the value has crossed
+    # back inside the band by this hysteresis offset (stop hysteresis)
+    "closedTempHysteresis": 0.5,
+    "closedHumHysteresis": 2.0,
 }
 
 ## Console friendly alias -> buffer key mapping (device type -> buffer key)
@@ -661,4 +669,12 @@ BUFFER_KEY_BY_PERFECTION_CHANNEL = {
     "temperature": "vpdPerfectionTempBuffer",
     "hum": "vpdPerfectionHumBuffer",
     "humidity": "vpdPerfectionHumBuffer",
+    "stop": "vpdStopHysteresis",
+}
+
+BUFFER_KEY_BY_CLOSED_CHANNEL = {
+    "temp": "closedTempHysteresis",
+    "temperature": "closedTempHysteresis",
+    "hum": "closedHumHysteresis",
+    "humidity": "closedHumHysteresis",
 }

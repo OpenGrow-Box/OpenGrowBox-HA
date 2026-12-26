@@ -147,6 +147,27 @@ class OGBVPDActions:
             buffers.get("vpdPerfectionHumBuffer", DEFAULT_BUFFERS["vpdPerfectionHumBuffer"])
         )
 
+        # A buffer wider than half the band would move the low threshold above
+        # the high threshold, so heating and cooling could fire in the same
+        # cycle. Clamp it to half the band (same safety rule as the closed
+        # environment hysteresis).
+        if min_temp is not None and max_temp is not None:
+            max_temp_buffer = max(0.0, (float(max_temp) - float(min_temp)) / 2.0)
+            if TEMP_BUFFER > max_temp_buffer:
+                _LOGGER.warning(
+                    f"{self.ogb.room}: vpdPerfectionTempBuffer {TEMP_BUFFER} exceeds "
+                    f"half the temperature band ({max_temp_buffer}); clamping"
+                )
+                TEMP_BUFFER = max_temp_buffer
+        if min_hum is not None and max_hum is not None:
+            max_hum_buffer = max(0.0, (float(max_hum) - float(min_hum)) / 2.0)
+            if HUM_BUFFER > max_hum_buffer:
+                _LOGGER.warning(
+                    f"{self.ogb.room}: vpdPerfectionHumBuffer {HUM_BUFFER} exceeds "
+                    f"half the humidity band ({max_hum_buffer}); clamping"
+                )
+                HUM_BUFFER = max_hum_buffer
+
         # Effektive Schwellen (das ist der Wert, der wirklich verglichen wird)
         temp_low_threshold = min_temp + TEMP_BUFFER if min_temp is not None else None
         temp_high_threshold = max_temp - TEMP_BUFFER if max_temp is not None else None
@@ -437,6 +458,49 @@ class OGBVPDActions:
         action_map = self._add_bounds_correction_actions(action_map, capabilities, "Perfection-")
 
         await self.action_manager.checkLimitsAndPublicate(action_map)
+
+    async def stop_vpd_correction(
+        self, capabilities: Dict[str, Any], context: str = "Perfection-"
+    ):
+        """Stop a running VPD correction after VPD returned into the band.
+
+        Every VPD-controlled device is reduced, then the physical min/max bounds
+        corrections are re-added so a device that is still required by the
+        plant-stage limits is switched back on in the same cycle.
+        """
+        action_message = "VPD-Hold Stop Action"
+        action_map = []
+
+        for capability in (
+            "canExhaust",
+            "canIntake",
+            "canVentilate",
+            "canHumidify",
+            "canDehumidify",
+            "canHeat",
+            "canCool",
+        ):
+            if capabilities.get(capability, {}).get("state", False):
+                action_map.append(
+                    self._create_action(capability, "Reduce", action_message)
+                )
+        if capabilities.get("canClimate", {}).get("state", False):
+            action_map.append(
+                self._create_action("canClimate", "Reduce", action_message)
+            )
+
+        action_map = self._add_bounds_correction_actions(
+            action_map, capabilities, context
+        )
+
+        if context.startswith("Target"):
+            await self.action_manager.checkLimitsAndPublicateTarget(
+                action_map, from_deadband_correction=True
+            )
+        else:
+            await self.action_manager.checkLimitsAndPublicate(
+                action_map, from_deadband_correction=True
+            )
 
     async def increase_vpd_target(self, capabilities: Dict[str, Any]):
         """Increase VPD for VPD Target mode with staged activation."""

@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ..OGBDevices.Lift import Lift
 
 from ..data.OGBParams.OGBParams import (
+    BUFFER_KEY_BY_CLOSED_CHANNEL,
     BUFFER_KEY_BY_PERFECTION_CHANNEL,
     BUFFER_KEY_BY_TYPE,
     DEFAULT_BUFFERS,
@@ -123,13 +124,15 @@ class OGBConsoleManager:
         self.register_command(
             "buffer",
             self.cmd_buffer,
-            "Shows or sets hysteresis buffers (dampening and VPD Perfection bounds)",
-            "buffer [damper <type> <value> | perfection <temp|humidity> <value>]",
+            "Shows or sets hysteresis buffers (dampening, VPD Perfection bounds, closed environment)",
+            "buffer [damper <type> <value> | perfection <temp|humidity> <value> | closed <temp|humidity> <value>]",
             [
                 "buffer",
                 "buffer damper cooler 1.5",
                 "buffer perfection temp 2.0",
                 "buffer perfection humidity 4.0",
+                "buffer closed temp 0.5",
+                "buffer closed humidity 2.0",
             ],
         )
 
@@ -524,7 +527,8 @@ class OGBConsoleManager:
         Usage:
             buffer
             buffer damper <type> <value>            type: heater|cooler|humidifier|dehumidifier
-            buffer perfection <channel> <value>     channel: temp|humidity
+            buffer perfection <channel> <value>     channel: temp|humidity|stop
+            buffer closed <channel> <value>         channel: temp|humidity
         """
         buffers = self.data_store.getDeep("controlOptionData.buffers") or {}
 
@@ -543,6 +547,14 @@ class OGBConsoleManager:
             for channel in ("temp", "humidity"):
                 key = BUFFER_KEY_BY_PERFECTION_CHANNEL[channel]
                 response += f"    {channel:<14} : {current(key)}  ({key})\n"
+            response += (
+                f"    {'stop':<14} : {current('vpdStopHysteresis')}"
+                f"  (vpdStopHysteresis)\n"
+            )
+            response += "  Closed Environment (stop after crossing back):\n"
+            for channel in ("temp", "humidity"):
+                key = BUFFER_KEY_BY_CLOSED_CHANNEL[channel]
+                response += f"    {channel:<14} : {current(key)}  ({key})\n"
             response += "=" * 52
             response += "\nExample: buffer damper cooler 1.5"
             await self._send_response(response)
@@ -554,7 +566,8 @@ class OGBConsoleManager:
                 "  buffer                                Show all buffers\n"
                 "  buffer damper <type> <value>          type: "
                 f"{', '.join(BUFFER_KEY_BY_TYPE)}\n"
-                "  buffer perfection <channel> <value>   channel: temp, humidity\n"
+                "  buffer perfection <channel> <value>   channel: temp, humidity, stop\n"
+                "  buffer closed <channel> <value>       channel: temp, humidity\n"
                 "Buffers are applied on the next control cycle, no restart needed."
             )
             return
@@ -562,18 +575,23 @@ class OGBConsoleManager:
         scope = params[0].lower()
         if scope == "damper":
             key_map = BUFFER_KEY_BY_TYPE
+            target_label = "type"
         elif scope == "perfection":
             key_map = BUFFER_KEY_BY_PERFECTION_CHANNEL
+            target_label = "channel"
+        elif scope == "closed":
+            key_map = BUFFER_KEY_BY_CLOSED_CHANNEL
+            target_label = "channel"
         else:
             await self._send_response(
-                f"⚠️ Unknown scope: '{params[0]}'\n" "Valid scopes: damper, perfection"
+                f"⚠️ Unknown scope: '{params[0]}'\n" "Valid scopes: damper, perfection, closed"
             )
             return
 
         if len(params) != 3:
             await self._send_response(
                 f"⚠️ Invalid arguments.\n"
-                f"Usage: buffer {scope} <{'type' if scope == 'damper' else 'channel'}> <value>\n"
+                f"Usage: buffer {scope} <{target_label}> <value>\n"
                 f"Valid: {', '.join(key_map)}"
             )
             return
@@ -581,7 +599,7 @@ class OGBConsoleManager:
         target = params[1].lower()
         if target not in key_map:
             await self._send_response(
-                f"⚠️ Unknown {'type' if scope == 'damper' else 'channel'}: '{params[1]}'\n"
+                f"⚠️ Unknown {target_label}: '{params[1]}'\n"
                 f"Available: {', '.join(key_map)}"
             )
             return

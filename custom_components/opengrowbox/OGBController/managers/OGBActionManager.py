@@ -88,9 +88,13 @@ class OGBActionManager:
         # VPD events
         self.event_manager.on("increase_vpd", self._handle_increase_vpd)
         self.event_manager.on("reduce_vpd", self._handle_reduce_vpd)
+        self.event_manager.on("vpd_stop_correction", self._handle_vpd_stop_correction)
         self.event_manager.on("FineTune_vpd", self._handle_fine_tune_vpd)
         self.event_manager.on("vpdt_increase_vpd", self._handle_vpdt_increase_vpd)
         self.event_manager.on("vpdt_reduce_vpd", self._handle_vpdt_reduce_vpd)
+        self.event_manager.on(
+            "vpdt_stop_correction", self._handle_vpdt_stop_correction
+        )
         self.event_manager.on("vpdt_finetune_vpd", self._handle_vpdt_finetune_vpd)
 
         # Premium events
@@ -371,6 +375,16 @@ class OGBActionManager:
             await self.vpd_actions.reduce_vpd(capabilities)
         else:
             _LOGGER.debug(f"🔥 {self.room}: vpd_actions NOT INITIALIZED - action skipped!")
+
+    async def _handle_vpd_stop_correction(self, capabilities):
+        """Stop a VPD Perfection correction after VPD returned into the band."""
+        if self.vpd_actions:
+            await self.vpd_actions.stop_vpd_correction(capabilities, "Perfection-")
+
+    async def _handle_vpdt_stop_correction(self, capabilities):
+        """Stop a VPD Target correction after VPD returned into the band."""
+        if self.vpd_actions:
+            await self.vpd_actions.stop_vpd_correction(capabilities, "Target-")
 
     async def _handle_fine_tune_vpd(self, capabilities):
         """Handle VPD fine-tune requests."""
@@ -1233,7 +1247,9 @@ class OGBActionManager:
             final_actions, blocked_actions, dampening_enabled
         )
 
-    async def checkLimitsAndPublicateTarget(self, actionMap: List):
+    async def checkLimitsAndPublicateTarget(
+        self, actionMap: List, from_deadband_correction: bool = False
+    ):
         """
         Process VPD Target actions with VPD-based deviation only (no temp/hum weights).
 
@@ -1265,11 +1281,14 @@ class OGBActionManager:
         if not await self._check_vpd_night_hold(actionMap):
             return
 
-        # Check deadband - if VPD is in quiet zone, pause all devices
-        in_deadband, reason = self._is_vpd_in_deadband()
-        if in_deadband:
-            await self._emit_quiet_zone_idle()
-            return
+        # Check deadband - if VPD is in quiet zone, pause all devices.
+        # Deadband correction actions are produced *because* VPD sits inside the
+        # deadband, so they must not be discarded again.
+        if not from_deadband_correction:
+            in_deadband, reason = self._is_vpd_in_deadband()
+            if in_deadband:
+                await self._emit_quiet_zone_idle()
+                return
 
         # For VPD Target: Calculate VPD deviation only (not temp/hum weighted deviations)
         # VPD Target is based on VPD value only, not plant stage temp/hum limits
@@ -1612,11 +1631,12 @@ class OGBActionManager:
     def _apply_negative_pressure_guard(self, action_map: List) -> List:
         """Ensure negative pressure when both intake and exhaust are available.
 
-        Only triggers when the room has both canIntake and canExhaust capabilities.
+        Only triggers when the room has an air inlet (canIntake or canWindow) and
+        a canExhaust capability.
         If the action map would push the tent into positive pressure
-        (Exhaust Reduce + Intake Increase), the intake Increase is rewritten to
-        Reduce so exhaust always dominates and air is pulled through the carbon
-        filter instead of leaking unfiltered through gaps.
+        (Exhaust Reduce + Intake/Window Increase), every such Increase is
+        rewritten to Reduce so exhaust always dominates and air is pulled
+        through the carbon filter instead of leaking unfiltered through gaps.
 
         An intake increase that the EnvironmentGuard allowed for a humidity or
         mold-hygiene reason is never rewritten (see HUMIDITY_ALLOW_MARKER).
@@ -1641,34 +1661,54 @@ class OGBActionManager:
 
         caps = self.data_store.get("capabilities") or {}
         has_intake = caps.get("canIntake", {}).get("state", False)
+        has_window = caps.get("canWindow", {}).get("state", False)
         has_exhaust = caps.get("canExhaust", {}).get("state", False)
 
-        if not has_intake or not has_exhaust:
+        if not (has_intake or has_window) or not has_exhaust:
             _LOGGER.debug(
-                f"{self.room}: NegativePressureGuard skipped - need both "
-                f"canIntake and canExhaust (intake={has_intake}, exhaust={has_exhaust})"
+                f"{self.room}: NegativePressureGuard skipped - need an air inlet "
+                f"(canIntake or canWindow) and canExhaust "
+                f"(intake={has_intake}, window={has_window}, exhaust={has_exhaust})"
             )
             return action_map
 
-        # Determine current fan action intents
-        exhaust_action = None
-        intake_action = None
-        intake_index = None
-
+        # Collect every air-exchange action. A room can have more than one
+        # intake (or a window) and the old code only inspected the last one.
+        exhaust_actions = []
+        positive_pressure_actions = []
         for idx, action in enumerate(action_map):
             cap = getattr(action, "capability", None)
             if cap == "canExhaust":
-                exhaust_action = getattr(action, "action", None)
-            elif cap == "canIntake":
-                intake_action = getattr(action, "action", None)
-                intake_index = idx
+                exhaust_actions.append((idx, action))
+            elif cap in ("canIntake", "canWindow"):
+                positive_pressure_actions.append((idx, action))
 
-        # The dangerous combination: less exhaust + more intake = positive pressure
-        if exhaust_action == "Reduce" and intake_action == "Increase":
-            if intake_index is None:
-                return action_map
+        exhaust_running = any(
+            getattr(action, "action", None) == "Increase"
+            for _, action in exhaust_actions
+        )
+        exhaust_reduced = any(
+            getattr(action, "action", None) == "Reduce"
+            for _, action in exhaust_actions
+        )
 
-            original_action = action_map[intake_index]
+        # The dangerous combination: no exhaust running + intake/window increase
+        # = positive pressure. If any exhaust is increasing, the room is not in
+        # the "exhaust reduced" state and the guard stays out of the way.
+        if exhaust_running or not exhaust_reduced:
+            return action_map
+
+        targets = [
+            (idx, action)
+            for idx, action in positive_pressure_actions
+            if getattr(action, "action", None) == "Increase"
+        ]
+        if not targets:
+            return action_map
+
+        action_map = list(action_map)
+        for idx, original_action in targets:
+            cap = getattr(original_action, "capability", "air exchange")
             old_message = getattr(original_action, "message", "")
 
             # The EnvironmentGuard ran before this guard and explicitly allowed this
@@ -1677,14 +1717,14 @@ class OGBActionManager:
             # emergency, so leave the action untouched.
             if HUMIDITY_ALLOW_MARKER in (old_message or ""):
                 _LOGGER.debug(
-                    f"{self.room}: NegativePressureGuard kept Intake Increase "
+                    f"{self.room}: NegativePressureGuard kept {cap} Increase "
                     f"(EnvironmentGuard humidity allow-reason; mold hygiene wins "
                     f"over negative pressure)"
                 )
-                return action_map
+                continue
 
             new_message = (
-                f"{old_message} [NegativePressureGuard: Intake Increase -> Reduce "
+                f"{old_message} [NegativePressureGuard: {cap} Increase -> Reduce "
                 f"to maintain negative pressure]"
             ).strip()
 
@@ -1703,11 +1743,10 @@ class OGBActionManager:
                     getattr(original_action, "priority", "medium") or "medium"
                 )
 
-            action_map = list(action_map)
-            action_map[intake_index] = guarded_action
+            action_map[idx] = guarded_action
 
             _LOGGER.debug(
-                f"{self.room}: NegativePressureGuard corrected Intake Increase -> Reduce "
+                f"{self.room}: NegativePressureGuard corrected {cap} Increase -> Reduce "
                 f"(Exhaust is Reduce; positive pressure / odor leak prevented)"
             )
 
@@ -1731,6 +1770,7 @@ class OGBActionManager:
         # Lazy import avoids circular import during module initialization.
         try:
             from ..actions.OGBEnvironmentGuard import (
+                GUARD_CHECKED_MARKER,
                 HUMIDITY_ALLOW_MARKER,
                 evaluate_environment_guard,
                 is_humidity_allow_reason,
@@ -1749,6 +1789,14 @@ class OGBActionManager:
             action_type = getattr(action, "action", None)
 
             if not cap or not action_type:
+                guarded_actions.append(action)
+                continue
+
+            # The guard runs more than once per cycle (action manager, then
+            # publicationActionHandler, then the device event). Actions that
+            # were already evaluated carry a marker and are passed through
+            # unchanged so the safety state is not evaluated twice.
+            if GUARD_CHECKED_MARKER in (getattr(action, "message", "") or ""):
                 guarded_actions.append(action)
                 continue
 
@@ -1814,6 +1862,9 @@ class OGBActionManager:
                 )
             else:
                 reason = metadata.get("reason", "allowed")
+                if reason == "not_applicable":
+                    guarded_actions.append(action)
+                    continue
                 if "humidity" in reason.lower() or "temp" in reason.lower():
                     await self.event_manager.emit(
                         "LogForClient",
@@ -1857,6 +1908,15 @@ class OGBActionManager:
                             f"{self.room}: EnvironmentGuard allowed {cap} for humidity "
                             f"reason {reason} - marked for NegativePressureGuard"
                         )
+                if GUARD_CHECKED_MARKER not in (getattr(action, "message", "") or ""):
+                    new_message = (
+                        f"{getattr(action, 'message', '') or ''} {GUARD_CHECKED_MARKER}"
+                    ).strip()
+                    try:
+                        action = dataclasses.replace(action, message=new_message)
+                    except TypeError:
+                        action = copy.copy(action)
+                        action.message = new_message
                 guarded_actions.append(action)
 
         return guarded_actions

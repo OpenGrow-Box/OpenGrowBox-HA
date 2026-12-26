@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import List, Optional, Tuple
 
 from ..actions.DryingActions import DryingActions
+from ..data.OGBParams.OGBParams import DEFAULT_BUFFERS
 from ..data.OGBDataClasses.OGBPublications import (OGBActionPublication,
                                              OGBCropSteeringPublication,
                                              OGBDripperAction, OGBECAction,
@@ -53,6 +54,11 @@ class OGBModeManager:
         self._ai_bridge_started = False
 
         self.currentMode = None
+        # Tracks whether the current VPD correction is still active. A stop
+        # action is only emitted once VPD has crossed back into the band by
+        # vpdStopHysteresis, which prevents start/stop oscillation at the edge.
+        self._vpd_correction_active = False
+        self._vpd_correction_direction: str | None = None
         self._hydro_task: asyncio.Task | None = None
         self._retrive_task: asyncio.Task | None = None
         self._crop_steering_task: asyncio.Task | None = None
@@ -719,6 +725,12 @@ class OGBModeManager:
             )
             return
 
+        if tentMode != getattr(self, "currentMode", None):
+            # Mode changed - the previous correction state no longer applies.
+            self._vpd_correction_active = False
+            self._vpd_correction_direction = None
+            self.currentMode = tentMode
+
         if tentMode == "VPD Perfection":
             await self.handle_vpd_perfection()
         elif tentMode == "VPD Target":
@@ -795,6 +807,41 @@ class OGBModeManager:
             "LogForClient", {"Name": self.room, "Mode": "Closed Environment"}
         )
 
+    def _get_vpd_stop_hysteresis(self) -> float:
+        """Return the configured VPD stop hysteresis (>= 0)."""
+        buffers = self.data_store.getDeep("controlOptionData.buffers") or {}
+        try:
+            value = float(
+                buffers.get(
+                    "vpdStopHysteresis", DEFAULT_BUFFERS["vpdStopHysteresis"]
+                )
+            )
+        except (TypeError, ValueError):
+            value = float(DEFAULT_BUFFERS["vpdStopHysteresis"])
+        return max(0.0, value)
+
+    def _should_stop_vpd_correction(
+        self, current_vpd: float, min_vpd: float, max_vpd: float
+    ) -> bool:
+        """Return True when a running correction has crossed back into the band.
+
+        The correction is only stopped after VPD has moved inside the band by
+        the configured hysteresis, not directly at the band edge.
+        """
+        if not getattr(self, "_vpd_correction_active", False):
+            return False
+        hysteresis = self._get_vpd_stop_hysteresis()
+        direction = getattr(self, "_vpd_correction_direction", None)
+        if direction == "increase":
+            return current_vpd >= float(min_vpd) + hysteresis
+        if direction == "reduce":
+            return current_vpd <= float(max_vpd) - hysteresis
+        return False
+
+    def _clear_vpd_correction_state(self) -> None:
+        self._vpd_correction_active = False
+        self._vpd_correction_direction = None
+
     ## VPD Modes
     async def handle_vpd_perfection(self):
         """
@@ -840,6 +887,7 @@ class OGBModeManager:
                 if correction_actions:
                     _LOGGER.debug(f"{self.room}: Processing {len(correction_actions)} deadband correction actions through action chain")
                     await self.action_manager.checkLimitsAndPublicate(correction_actions, from_deadband_correction=True)
+                self._clear_vpd_correction_state()
                 return  # Keine normalen VPD Actions ausführen
             # If deadband is NOT active (e.g., night mode without nightVPDHold), continue to normal cycle
         else:
@@ -851,16 +899,30 @@ class OGBModeManager:
             _LOGGER.debug(
                 f"{self.room}: Current VPD ({currentVPD}) below minimum ({perfectionMinVPD}). Increasing VPD."
             )
+            self._vpd_correction_active = True
+            self._vpd_correction_direction = "increase"
             await self.event_manager.emit("increase_vpd", capabilities)
         elif float(currentVPD) > float(perfectionMaxVPD):
             _LOGGER.debug(
                 f"{self.room}: Current VPD ({currentVPD}) above maximum ({perfectionMaxVPD}). Reducing VPD."
             )
+            self._vpd_correction_active = True
+            self._vpd_correction_direction = "reduce"
             await self.event_manager.emit("reduce_vpd", capabilities)
+        elif self._should_stop_vpd_correction(
+            float(currentVPD), float(perfectionMinVPD), float(perfectionMaxVPD)
+        ):
+            _LOGGER.debug(
+                f"{self.room}: Current VPD ({currentVPD}) back inside target band "
+                f"({perfectionMinVPD} - {perfectionMaxVPD}) by "
+                f"{self._get_vpd_stop_hysteresis()}. Stopping VPD correction."
+            )
+            self._clear_vpd_correction_state()
+            await self.event_manager.emit("vpd_stop_correction", capabilities)
         else:
             _LOGGER.debug(
                 f"{self.room}: Current VPD ({currentVPD}) within target band "
-                f"({perfectionMinVPD} - {perfectionMaxVPD}). No correction needed."
+                f"({perfectionMinVPD} - {perfectionMaxVPD}). Holding correction."
             )
 
         if self.data_store.getDeep("controlOptions.co2Control"):
@@ -942,6 +1004,7 @@ class OGBModeManager:
                     if correction_actions:
                         _LOGGER.debug(f"{self.room}: Processing {len(correction_actions)} deadband correction actions through action chain")
                         await self.action_manager.checkLimitsAndPublicate(correction_actions, from_deadband_correction=True)
+                    self._clear_vpd_correction_state()
                     return  # Keine normalen VPD Actions ausführen
                 # If deadband is NOT active (e.g., night mode without nightVPDHold), continue to normal cycle
             else:
@@ -953,12 +1016,24 @@ class OGBModeManager:
                 _LOGGER.debug(
                     f"{self.room}: Current VPD ({currentVPD}) is below minimum ({min_vpd}). Increasing VPD."
                 )
+                self._vpd_correction_active = True
+                self._vpd_correction_direction = "increase"
                 await self.event_manager.emit("vpdt_increase_vpd", capabilities)
             elif currentVPD > max_vpd:
                 _LOGGER.debug(
                     f"{self.room}: Current VPD ({currentVPD}) is above maximum ({max_vpd}). Reducing VPD."
                 )
+                self._vpd_correction_active = True
+                self._vpd_correction_direction = "reduce"
                 await self.event_manager.emit("vpdt_reduce_vpd", capabilities)
+            elif self._should_stop_vpd_correction(currentVPD, min_vpd, max_vpd):
+                _LOGGER.debug(
+                    f"{self.room}: Current VPD ({currentVPD}) back inside target band "
+                    f"({min_vpd} - {max_vpd}) by "
+                    f"{self._get_vpd_stop_hysteresis()}. Stopping VPD correction."
+                )
+                self._clear_vpd_correction_state()
+                await self.event_manager.emit("vpdt_stop_correction", capabilities)
             else:
                 _LOGGER.debug(
                     f"{self.room}: Current VPD ({currentVPD}) within target band "

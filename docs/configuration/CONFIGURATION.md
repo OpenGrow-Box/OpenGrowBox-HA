@@ -308,10 +308,11 @@ for the full decision table.
 ### Hysteresis Buffers
 
 Hysteresis buffers decide **how early** a device reacts before a limit is actually
-reached. They exist to stop short-cycling and to correct values early instead of
-waiting for a hard limit violation.
+reached and **how long** it keeps running afterwards. They exist to stop
+short-cycling and to correct values early instead of waiting for a hard limit
+violation.
 
-OpenGrowBox keeps two independent buffer groups, both stored in
+OpenGrowBox keeps three independent buffer groups, all stored in
 `controlOptionData.buffers`:
 
 #### Dampening buffers
@@ -341,6 +342,12 @@ injected.
 |-----|-----------|---------|
 | `vpdPerfectionTempBuffer` | Temperature bounds (°C) | `1.5` |
 | `vpdPerfectionHumBuffer` | Humidity bounds (%RH) | `3.0` |
+| `vpdStopHysteresis` | Stop hysteresis for VPD Perfection/Target (kPa) | `0.02` |
+
+The temperature/humidity buffers are clamped to **half the band width**
+(`(max - min) / 2`) with a warning. A buffer wider than that would move the low
+threshold above the high threshold, so heating and cooling could fire in the
+same cycle.
 
 | Bounds branch | Trigger |
 |---------------|---------|
@@ -359,17 +366,58 @@ Perfection-Bounds: Temp high (26.2 > 25.5 [max_temp=27.0°C, buffer=1.5°C])
 > **Tuning note**: these buffers widen or narrow the reaction band. If a bounds
 > action appears to fire "too early" or "too late" in the log, compare the
 > reported threshold against your configured limit — the buffer is the difference.
-> A buffer larger than half of your temperature band effectively disables the
-> device, because the band is then always exceeded on one side.
+> A buffer larger than half of your band is clamped to half the band and logs a
+> warning; it can never invert the thresholds.
+
+#### VPD stop hysteresis
+
+A VPD correction is not stopped at the band edge. Once started, it keeps running
+until VPD has crossed back into the target band by `vpdStopHysteresis`:
+
+| VPD Perfection / Target state | Action |
+|-------------------------------|--------|
+| VPD below `min` | start increase correction |
+| VPD back above `min + vpdStopHysteresis` | stop correction |
+| VPD above `max` | start reduce correction |
+| VPD back below `max - vpdStopHysteresis` | stop correction |
+
+Stopping re-applies the physical min/max bounds corrections in the same cycle, so
+a device that is still required by the plant-stage limits is switched back on.
+
+#### Closed Environment hysteresis
+
+Applied by `ClosedActions` in **Closed Environment** mode. These are **stop**
+hysteresis values: a correction still starts only when the value leaves the
+`min`/`max` band, but an already running device is kept on until the value has
+crossed back inside the band by the configured offset. Only then is the device
+explicitly stopped (`Reduce`).
+
+| Key | Applies to | Default |
+|-----|-----------|---------|
+| `closedTempHysteresis` | Temperature stop band (°C) | `0.5` |
+| `closedHumHysteresis` | Humidity stop band (%RH) | `2.0` |
+
+Example with `maxTemp = 28.0` and `closedTempHysteresis = 0.5`:
+
+| Temperature | Cooling device | Action |
+|-------------|----------------|--------|
+| `> 28.0 °C` | off | `canCool Increase` (start) |
+| `27.5 … 28.0 °C` | on | no new action (keep running) |
+| `< 27.5 °C` | on | `canCool Reduce` (stop) |
+
+The same logic applies to heating (`minTemp + hysteresis`), humidifying
+(`minHumidity + hysteresis`) and dehumidifying (`maxHumidity - hysteresis`).
+The value is clamped to half the band width so the start and stop bands can
+never overlap.
 
 #### `buffer` console command
 
 Use the console to inspect and change buffers at runtime. Values are applied on the
-next control cycle — **no restart and no reload required**, because both readers
+next control cycle — **no restart and no reload required**, because all readers
 fetch the values from the datastore on every cycle.
 
 ```bash
-# Show all buffers, both groups, with their current values
+# Show all buffers, all groups, with their current values
 buffer
 
 # Show usage
@@ -380,7 +428,8 @@ buffer -h
 |---------|-------------|
 | `buffer` | List all buffers with current values |
 | `buffer damper <type> <value>` | Set a dampening buffer. `<type>` = `heater`, `cooler`, `humidifier`, `dehumidifier` |
-| `buffer perfection <channel> <value>` | Set a bounds buffer. `<channel>` = `temp` (alias `temperature`) or `humidity` (alias `hum`) |
+| `buffer perfection <channel> <value>` | Set a bounds buffer or the VPD stop hysteresis. `<channel>` = `temp` (alias `temperature`), `humidity` (alias `hum`) or `stop` |
+| `buffer closed <channel> <value>` | Set a Closed Environment stop hysteresis. `<channel>` = `temp` (alias `temperature`) or `humidity` (alias `hum`) |
 
 Values must be zero or positive. The response reports the transition:
 
@@ -390,6 +439,12 @@ $ buffer damper cooler 1.5
 
 $ buffer perfection temp 2.0
 ✅ Buffer 'vpdPerfectionTempBuffer' (perfection temp) set: 1.5 → 2.0
+
+$ buffer perfection stop 0.03
+✅ Buffer 'vpdStopHysteresis' (perfection stop) set: 0.02 → 0.03
+
+$ buffer closed temp 1.0
+✅ Buffer 'closedTempHysteresis' (closed temp) set: 0.5 → 1.0
 
 $ buffer damper bogus 1
 ⚠️ Unknown type: 'bogus'

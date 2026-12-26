@@ -138,10 +138,11 @@ All guards immediately stop irrigation and send a **critical push notification**
 | **Sensor Stuck** | VWC unchanged for 15 consecutive readings | Stop irrigation, notify |
 | **Sensor Jump** | VWC change > 30% between two readings | Discard reading, notify |
 | **Ineffective Irrigation** | 3+ shots without VWC rise ≥ 0.5% | Stop irrigation, notify (pump/empty/sensor issue) |
-| **Max Runtime** | Total pump runtime per cycle ≥ 5 min | Stop irrigation, notify |
+| **Max Runtime** | Continuous pump runtime in one irrigation window ≥ 5 min | Stop irrigation, notify |
 
 These guards are active in **Automatic** mode (hard stop) and in **Manual-Transition** mode.
 In pure **Manual** mode the non-critical guards warn instead of block (see §4).
+In Manual/Manual-Transition the runtime window resets before every scheduled or emergency shot, so spaced shots do not accumulate toward the 5 min cap. A latched guard re-arms as soon as its condition is safe again.
 
 
 ### 4. Manual Mode (Manual vs Manual-Transition)
@@ -182,6 +183,10 @@ Manual mode comes in two flavours, selected via the CropSteering mode entity:
 > irrigation) **warn** (one notification per reason, rate-limited) but do **not** block manual
 > irrigation — the user is in control. Only the hardware-critical guards (`flood_guard` VWC ≥ 90%,
 > `max_runtime` pump cap) still hard-stop in Manual mode.
+>
+> The `max_runtime` cap applies to one continuous shot/runtime window. The window is reset before
+> each new scheduled or emergency shot, so a normal dryback interval never accumulates into a
+> false 5 min trigger. A latched failsafe is cleared again as soon as its condition is safe.
 
 #### Manual Mode Phase Selection (v3.3)
 

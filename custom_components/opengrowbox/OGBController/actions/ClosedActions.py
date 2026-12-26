@@ -8,6 +8,7 @@ Manages CO2, O2, humidity, and air recirculation without traditional ventilation
 import logging
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+from ..data.OGBParams.OGBParams import BUFFER_KEY_BY_CLOSED_CHANNEL, DEFAULT_BUFFERS
 from ..logic.ClosedControlLogic import ClosedControlLogic
 
 if TYPE_CHECKING:
@@ -63,9 +64,8 @@ class ClosedActions:
         self.air_mixing_humidity_trigger = 3.5  # %RH: avoid unnecessary mixing near target
         self._o2_warning_logged = False
 
-        # NEW: Hysteresis to prevent device oscillation (on/off cycling)
-        self.temp_hysteresis = 0.5  # °C: must drop this far below max before cooling stops
-        self.hum_hysteresis = 2.0   # %RH: must drop this far below max before dehumidifying stops
+        # Hysteresis values are read per cycle from controlOptionData.buffers
+        # (DEFAULT_BUFFERS fallback) so the console can tune them at runtime.
 
         # NEW: Thermal safety limits
         self.temp_emergency_high = 35.0  # °C: absolute maximum before emergency exhaust
@@ -299,6 +299,57 @@ class ClosedActions:
         except (TypeError, ValueError):
             return 0.0
 
+    def _get_buffer_value(self, key: str) -> float:
+        """Read a buffer value from the datastore with DEFAULT_BUFFERS fallback."""
+        buffers = self.ogb.dataStore.getDeep("controlOptionData.buffers") or {}
+        try:
+            return float(buffers.get(key, DEFAULT_BUFFERS[key]))
+        except (TypeError, ValueError):
+            return float(DEFAULT_BUFFERS[key])
+
+    def _get_hysteresis(self, channel: str, min_value: float, max_value: float) -> float:
+        """Return the effective hysteresis, clamped to half of the band width."""
+        key = BUFFER_KEY_BY_CLOSED_CHANNEL[channel]
+        hysteresis = self._get_buffer_value(key)
+        if hysteresis < 0:
+            hysteresis = 0.0
+
+        try:
+            max_allowed = max(0.0, (float(max_value) - float(min_value)) / 2)
+        except (TypeError, ValueError):
+            return hysteresis
+
+        if hysteresis > max_allowed:
+            _LOGGER.warning(
+                f"{self.ogb.room}: Closed hysteresis '{key}' ({hysteresis}) exceeds half the "
+                f"band width ({max_allowed}) - clamping to {max_allowed}"
+            )
+            hysteresis = max_allowed
+
+        return hysteresis
+
+    @staticmethod
+    def _climate_direction(current: float, mid: float) -> Optional[str]:
+        """Infer whether an active climate device is cooling or heating."""
+        if current > mid:
+            return "cooling"
+        if current < mid:
+            return "heating"
+        return None
+
+    def _build_stop_action(self, primary: str, fallback: str, capabilities: Dict[str, Any], message: str) -> Optional[Any]:
+        """Build a Reduce action for the device that is actually running."""
+        if self._is_device_active(primary):
+            return self._create_action(primary, "Reduce", message)
+        if self._is_device_active(fallback):
+            return self._create_action(fallback, "Reduce", message)
+        # Fall back to capability availability when device state is not reported
+        if capabilities.get(primary, {}).get("state", False):
+            return self._create_action(primary, "Reduce", message)
+        if capabilities.get(fallback, {}).get("state", False):
+            return self._create_action(fallback, "Reduce", message)
+        return None
+
     # =================================================================
     # Temperature Control (VPD-style: control when outside min/max)
     # =================================================================
@@ -306,7 +357,11 @@ class ClosedActions:
     async def control_temperature_closed(self, capabilities: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str]:
         """
         Control temperature like VPD: control when outside min/max bounds.
-        With hysteresis to prevent oscillation.
+
+        Start hysteresis: a correction starts only once the value leaves the
+        min/max band. Stop hysteresis: an already running device is kept on
+        until the value has crossed back inside the band by the configured
+        hysteresis offset, then it is explicitly turned off.
 
         Args:
             capabilities: Device capabilities and states
@@ -324,53 +379,66 @@ class ClosedActions:
             _LOGGER.warning(f"{self.ogb.room}: Closed temperature control skipped - invalid data")
             return [], "invalid"
 
-        current = temp_dev.get("current")
-        min_temp = temp_dev.get("min")
-        max_temp = temp_dev.get("max")
+        current = float(temp_dev.get("current"))
+        min_temp = float(temp_dev.get("min"))
+        max_temp = float(temp_dev.get("max"))
         status = temp_dev.get("status")
+        hysteresis = self._get_hysteresis("temp", min_temp, max_temp)
+        mid_temp = (min_temp + max_temp) / 2
 
         _LOGGER.debug(
-            f"{self.ogb.room}: Closed temp control: {current:.1f}°C (min={min_temp:.1f}, max={max_temp:.1f}, status={status})"
+            f"{self.ogb.room}: Closed temp control: {current:.1f}°C "
+            f"(min={min_temp:.1f}, max={max_temp:.1f}, status={status}, hysteresis={hysteresis:.2f})"
         )
 
-        # HYSTERESIS: Only stop cooling when temp drops below (max - hysteresis)
-        if status == "too_high":
-            # If cooler was active and we are now below the hysteresis threshold, skip action
-            if (
-                self._is_device_active("canCool")
-                and current is not None
-                and max_temp is not None
-                and current < (max_temp - self.temp_hysteresis)
-            ):
-                _LOGGER.debug(
-                    f"{self.ogb.room}: Temperature below hysteresis threshold "
-                    f"({current:.1f}°C < {max_temp:.1f}°C - {self.temp_hysteresis}°C), "
-                    f"keeping cooling off"
-                )
-                return [], "stabil_hysteresis"
+        cooling_active = self._is_device_active("canCool")
+        heating_active = self._is_device_active("canHeat")
+        climate_dir = None
+        if self._is_device_active("canClimate"):
+            climate_dir = self._climate_direction(current, mid_temp)
+            cooling_active = cooling_active or climate_dir == "cooling"
+            heating_active = heating_active or climate_dir == "heating"
+
+        start_cooling = status == "too_high"
+        start_heating = status == "too_low"
+
+        actions: List[Dict[str, Any]] = []
+
+        # Stop hysteresis: keep running inside [max - hysteresis, max] and only
+        # stop once the value has crossed back far enough.
+        if cooling_active and not start_cooling and current < (max_temp - hysteresis):
+            message = (
+                f"Closed temp: cooling stops ({current:.1f}°C < "
+                f"{max_temp - hysteresis:.1f}°C [max={max_temp:.1f}°C, hysteresis={hysteresis:.2f}°C])"
+            )
+            stop_action = self._build_stop_action("canCool", "canClimate", capabilities, message)
+            if stop_action is not None:
+                actions.append(stop_action)
+
+        if heating_active and not start_heating and current > (min_temp + hysteresis):
+            message = (
+                f"Closed temp: heating stops ({current:.1f}°C > "
+                f"{min_temp + hysteresis:.1f}°C [min={min_temp:.1f}°C, hysteresis={hysteresis:.2f}°C])"
+            )
+            stop_action = self._build_stop_action("canHeat", "canClimate", capabilities, message)
+            if stop_action is not None:
+                actions.append(stop_action)
+
+        if start_cooling:
             action_message = f"Closed temp: too hot ({current:.1f}°C > {max_temp:.1f}°C)"
-            actions = await self._decrease_temperature(capabilities, action_message)
+            actions.extend(await self._decrease_temperature(capabilities, action_message))
             return actions, "kuehlen"
-        elif status == "too_low":
-            # If heater was active and we are now above the hysteresis threshold, skip action
-            if (
-                self._is_device_active("canHeat")
-                and current is not None
-                and min_temp is not None
-                and current > (min_temp + self.temp_hysteresis)
-            ):
-                _LOGGER.debug(
-                    f"{self.ogb.room}: Temperature above hysteresis threshold "
-                    f"({current:.1f}°C > {min_temp:.1f}°C + {self.temp_hysteresis}°C), "
-                    f"keeping heating off"
-                )
-                return [], "stabil_hysteresis"
+
+        if start_heating:
             action_message = f"Closed temp: too cold ({current:.1f}°C < {min_temp:.1f}°C)"
-            actions = await self._increase_temperature(capabilities, action_message)
+            actions.extend(await self._increase_temperature(capabilities, action_message))
             return actions, "heizen"
-        else:
-            _LOGGER.debug(f"{self.ogb.room}: Closed temp in range, no action")
-            return [], "stabil"
+
+        if actions:
+            return actions, "stabil_hysteresis"
+
+        _LOGGER.debug(f"{self.ogb.room}: Closed temp in range, no action")
+        return [], "stabil"
 
     async def _increase_temperature(self, capabilities: Dict[str, Any], action_message: str) -> List[Dict[str, Any]]:
         """Increase temperature using available heating devices."""
@@ -417,6 +485,11 @@ class ClosedActions:
         Control humidity like VPD: control when outside min/max bounds.
         For closed environments, humidity rises continuously so we act when too high.
 
+        Start hysteresis: a correction starts only once the value leaves the
+        min/max band. Stop hysteresis: an already running device is kept on
+        until the value has crossed back inside the band by the configured
+        hysteresis offset, then it is explicitly turned off.
+
         Args:
             capabilities: Device capabilities and states
 
@@ -433,52 +506,55 @@ class ClosedActions:
             _LOGGER.warning(f"{self.ogb.room}: Closed humidity control skipped - invalid data")
             return [], "invalid"
 
-        current = hum_dev.get("current")
-        min_hum = hum_dev.get("min")
-        max_hum = hum_dev.get("max")
+        current = float(hum_dev.get("current"))
+        min_hum = float(hum_dev.get("min"))
+        max_hum = float(hum_dev.get("max"))
         status = hum_dev.get("status")
+        hysteresis = self._get_hysteresis("humidity", min_hum, max_hum)
 
         _LOGGER.debug(
-            f"{self.ogb.room}: Closed humidity control: {current:.1f}% (min={min_hum:.1f}, max={max_hum:.1f}, status={status})"
+            f"{self.ogb.room}: Closed humidity control: {current:.1f}% "
+            f"(min={min_hum:.1f}, max={max_hum:.1f}, status={status}, hysteresis={hysteresis:.2f})"
         )
 
-        if status == "too_low":
-            # If humidifier was active and we are now above the hysteresis threshold, skip action
-            if (
-                self._is_device_active("canHumidify")
-                and current is not None
-                and min_hum is not None
-                and current > (min_hum + self.hum_hysteresis)
-            ):
-                _LOGGER.debug(
-                    f"{self.ogb.room}: Humidity above hysteresis threshold "
-                    f"({current:.1f}% > {min_hum:.1f}% + {self.hum_hysteresis}%), "
-                    f"keeping humidifier off"
-                )
-                return [], "stabil_hysteresis"
-            action_message = f"Closed humidity: too dry ({current:.1f}% < {min_hum:.1f}%)"
-            actions = await self._increase_humidity(capabilities, action_message)
-            return actions, "befeuchten"
-        elif status == "too_high":
-            # If dehumidifier was active and we are now below the hysteresis threshold, skip action
-            if (
-                self._is_device_active("canDehumidify")
-                and current is not None
-                and max_hum is not None
-                and current < (max_hum - self.hum_hysteresis)
-            ):
-                _LOGGER.debug(
-                    f"{self.ogb.room}: Humidity below hysteresis threshold "
-                    f"({current:.1f}% < {max_hum:.1f}% - {self.hum_hysteresis}%), "
-                    f"keeping dehumidifier off"
-                )
-                return [], "stabil_hysteresis"
+        start_humidify = status == "too_low"
+        start_dehumidify = status == "too_high"
+
+        actions: List[Dict[str, Any]] = []
+
+        if self._is_device_active("canHumidify") and not start_humidify and current > (min_hum + hysteresis):
+            message = (
+                f"Closed humidity: humidifier stops ({current:.1f}% > "
+                f"{min_hum + hysteresis:.1f}% [min={min_hum:.1f}%, hysteresis={hysteresis:.2f}%])"
+            )
+            stop_action = self._build_stop_action("canHumidify", "canClimate", capabilities, message)
+            if stop_action is not None:
+                actions.append(stop_action)
+
+        if self._is_device_active("canDehumidify") and not start_dehumidify and current < (max_hum - hysteresis):
+            message = (
+                f"Closed humidity: dehumidifier stops ({current:.1f}% < "
+                f"{max_hum - hysteresis:.1f}% [max={max_hum:.1f}%, hysteresis={hysteresis:.2f}%])"
+            )
+            stop_action = self._build_stop_action("canDehumidify", "canClimate", capabilities, message)
+            if stop_action is not None:
+                actions.append(stop_action)
+
+        if start_dehumidify:
             action_message = f"Closed humidity: too humid ({current:.1f}% > {max_hum:.1f}%)"
-            actions = await self._decrease_humidity(capabilities, action_message)
+            actions.extend(await self._decrease_humidity(capabilities, action_message))
             return actions, "entfeuchten"
-        else:
-            _LOGGER.debug(f"{self.ogb.room}: Closed humidity in range, no action")
-            return [], "stabil"
+
+        if start_humidify:
+            action_message = f"Closed humidity: too dry ({current:.1f}% < {min_hum:.1f}%)"
+            actions.extend(await self._increase_humidity(capabilities, action_message))
+            return actions, "befeuchten"
+
+        if actions:
+            return actions, "stabil_hysteresis"
+
+        _LOGGER.debug(f"{self.ogb.room}: Closed humidity in range, no action")
+        return [], "stabil"
 
     async def _increase_humidity(self, capabilities: Dict[str, Any], action_message: str) -> List[Dict[str, Any]]:
         """Increase humidity using available humidification devices."""
@@ -622,23 +698,23 @@ class ClosedActions:
         co2_actions = await self.maintain_co2(capabilities)
         all_actions.extend(co2_actions)
         
-        # Temperature Control (only if NOT in temp deadband)
-        temp_status = "stabil"
-        if not temp_in_db:
-            temp_actions, temp_status = await self.control_temperature_closed(capabilities)
-            all_actions.extend(temp_actions)
-        else:
+        # Temperature Control
+        # Always run so the stop hysteresis can turn an active device off even
+        # when the value is inside the closed deadband. New corrections only
+        # start outside the min/max band, so the deadband keeps its anti-chatter
+        # intent for start actions.
+        temp_actions, temp_status = await self.control_temperature_closed(capabilities)
+        all_actions.extend(temp_actions)
+        if temp_in_db and not temp_actions:
             temp_status = f"stabil (deadband ±{temp_dev:.1f}°C)"
-            _LOGGER.debug(f"{self.ogb.room}: Temperature in deadband ({temp_dev:.1f}°C deviation) - skipping temp actions")
-        
-        # Humidity Control (only if NOT in humidity deadband)
-        hum_status = "stabil"
-        if not hum_in_db:
-            hum_actions, hum_status = await self.control_humidity_closed(capabilities)
-            all_actions.extend(hum_actions)
-        else:
+            _LOGGER.debug(f"{self.ogb.room}: Temperature in deadband ({temp_dev:.1f}°C deviation) - no temp actions")
+
+        # Humidity Control
+        hum_actions, hum_status = await self.control_humidity_closed(capabilities)
+        all_actions.extend(hum_actions)
+        if hum_in_db and not hum_actions:
             hum_status = f"stabil (deadband ±{hum_dev:.1f}%)"
-            _LOGGER.debug(f"{self.ogb.room}: Humidity in deadband ({hum_dev:.1f}% deviation) - skipping humidity actions")
+            _LOGGER.debug(f"{self.ogb.room}: Humidity in deadband ({hum_dev:.1f}% deviation) - no humidity actions")
         
         # Air Recirculation - always evaluate, independent of temp/humidity deadband
         # CO2 distribution needs air movement even when temp/humidity is stable

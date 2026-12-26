@@ -567,6 +567,13 @@ class OGBCSManager:
         self._irrigation_shot_count += 1
         self._last_irrigation_vwc = vwc_before
 
+    def _prepare_manual_irrigation_window(self):
+        """Start a fresh pump-runtime window for one manual shot."""
+        self._irrigation_total_seconds = 0.0
+        failsafe_stop = getattr(self, "_failsafe_stop", None)
+        if failsafe_stop is not None and failsafe_stop.get("reason") == "max_runtime":
+            self._clear_failsafe("new manual irrigation window")
+
     def _is_irrigation_ineffective(self, vwc_after: float) -> bool:
         """Check if recent irrigation shots did not increase VWC."""
         if self._last_irrigation_vwc is None or self._irrigation_shot_count == 0:
@@ -3643,6 +3650,10 @@ class OGBCSManager:
 
                         self._record_sensor_reading(vwc)
                         failsafe_reason = self._evaluate_failsafe_condition(vwc)
+
+                        if failsafe_reason is None and getattr(self, "_failsafe_stop", None) is not None:
+                            self._clear_failsafe("manual condition cleared")
+
                         if failsafe_reason is not None:
                             if failsafe_reason in ("flood_guard", "max_runtime"):
                                 # Hardware-critical guards stay hard stops even in manual.
@@ -3781,6 +3792,7 @@ class OGBCSManager:
 
                                 if vwc <= dryback_threshold:
                                     if shot_counter < shot_count:
+                                        self._prepare_manual_irrigation_window()
                                         irrigated = await self._irrigate_p2_to_capacity(
                                             vwc, vwc_max, shot_duration
                                         )
@@ -3867,6 +3879,7 @@ class OGBCSManager:
                                     f"{vwc_max:.1f}%, skipping emergency irrigation"
                                 )
                             else:
+                                self._prepare_manual_irrigation_window()
                                 await self._irrigate(duration=shot_duration, target_vwc=vwc_target, max_vwc=vwc_max)
                                 shot_counter += 1
                                 self.data_store.setDeep("CropSteering.shotCounter", shot_counter)
@@ -3909,6 +3922,7 @@ class OGBCSManager:
                                     f"{vwc_max:.1f}%, skipping scheduled irrigation"
                                 )
                             else:
+                                self._prepare_manual_irrigation_window()
                                 await self._irrigate(duration=shot_duration, target_vwc=vwc_target, max_vwc=vwc_max)
                                 shot_counter += 1
                                 self.data_store.setDeep("CropSteering.shotCounter", shot_counter)
@@ -4165,6 +4179,7 @@ class OGBCSManager:
             p3_emergency_count < max_emergency
             and time_since_last >= emergency_interval_seconds
         ):
+            self._prepare_manual_irrigation_window()
             await self._irrigate(
                 duration=emergency_shot_duration,
                 is_emergency=True,

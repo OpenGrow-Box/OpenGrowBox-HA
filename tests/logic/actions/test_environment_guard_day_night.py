@@ -225,7 +225,6 @@ def test_intake_prefers_outsite_when_available():
         ambient_hum=50.0,
         outsite_temp=25.0,
         outsite_hum=40.0,
-        has_intake=True,
         is_intake_action=True,
     )
 
@@ -243,7 +242,6 @@ def test_exhaust_uses_ambient():
         ambient_hum=50.0,
         outsite_temp=25.0,
         outsite_hum=40.0,
-        has_intake=False,
         is_intake_action=False,
     )
 
@@ -420,7 +418,7 @@ def test_plant_stage_high_humidity_allows_exhaust(stage_name, stage_config):
                 "maxHumidity": stage_config["maxHumidity"],
                 "minHumidity": stage_config["minHumidity"],
                 "AmbientTemp": stage_config["minTemp"] - 5,
-                "AmbientHum": 90.0,
+                "AmbientHum": stage_config["minHumidity"] - 10,
             },
             "controlOptions": {
                 "environmentGuardHumidityEmergencyThreshold": 90.0,
@@ -607,7 +605,7 @@ def test_closed_environment_humidity_critical_overrides_ambient():
                 "maxHumidity": 70.0,
                 "minHumidity": 50.0,
                 "AmbientTemp": 10.0,
-                "AmbientHum": 80.0,
+                "AmbientHum": 50.0,
             },
             "controlOptions": {},
             "capabilities": {"canExhaust": {"state": True}},
@@ -668,7 +666,7 @@ def test_closed_environment_plant_stage_humidity_overrides(stage_name, stage_con
                 "maxHumidity": stage_config["maxHumidity"],
                 "minHumidity": stage_config["minHumidity"],
                 "AmbientTemp": stage_config["minTemp"] - 5,
-                "AmbientHum": 80.0,
+                "AmbientHum": stage_config["minHumidity"] - 10,
             },
             "controlOptions": {},
             "capabilities": {"canExhaust": {"state": True}},

@@ -152,3 +152,135 @@ class TestNegativePressureGuard:
         intake_action = [a for a in result if a.capability == "canIntake"][0]
         assert "NegativePressureGuard" in intake_action.message
         assert intake_action.action == "Reduce"
+
+    def test_multiple_intake_increases_all_corrected(self):
+        mgr = make_manager(
+            {"canExhaust": {"state": True}, "canIntake": {"state": True}}
+        )
+        actions = [
+            make_action("canExhaust", "Reduce"),
+            make_action("canIntake", "Increase", message="intake-a"),
+            make_action("canIntake", "Increase", message="intake-b"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        assert action_names(result) == {
+            ("canExhaust", "Reduce"),
+            ("canIntake", "Reduce"),
+        }
+        assert all(a.action == "Reduce" for a in result if a.capability == "canIntake")
+
+    def test_window_increase_corrected(self):
+        mgr = make_manager(
+            {
+                "canExhaust": {"state": True},
+                "canIntake": {"state": True},
+                "canWindow": {"state": True},
+            }
+        )
+        actions = [
+            make_action("canExhaust", "Reduce"),
+            make_action("canWindow", "Increase"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        assert action_names(result) == {
+            ("canExhaust", "Reduce"),
+            ("canWindow", "Reduce"),
+        }
+
+    def test_window_only_inlet_corrected(self):
+        mgr = make_manager(
+            {"canExhaust": {"state": True}, "canWindow": {"state": True}}
+        )
+        actions = [
+            make_action("canExhaust", "Reduce"),
+            make_action("canWindow", "Increase"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        assert action_names(result) == {
+            ("canExhaust", "Reduce"),
+            ("canWindow", "Reduce"),
+        }
+
+    def test_all_intake_and_window_increases_corrected_together(self):
+        mgr = make_manager(
+            {
+                "canExhaust": {"state": True},
+                "canIntake": {"state": True},
+                "canWindow": {"state": True},
+            }
+        )
+        actions = [
+            make_action("canExhaust", "Reduce"),
+            make_action("canIntake", "Increase", message="intake-a"),
+            make_action("canIntake", "Increase", message="intake-b"),
+            make_action("canWindow", "Increase"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        assert action_names(result) == {
+            ("canExhaust", "Reduce"),
+            ("canIntake", "Reduce"),
+            ("canWindow", "Reduce"),
+        }
+
+    def test_humidity_marker_kept_while_other_inlet_corrected(self):
+        mgr = make_manager(
+            {"canExhaust": {"state": True}, "canIntake": {"state": True}}
+        )
+        actions = [
+            make_action("canExhaust", "Reduce"),
+            make_action(
+                "canIntake",
+                "Increase",
+                message="intake-a [EnvGuardHumidityAllow]",
+            ),
+            make_action("canIntake", "Increase", message="intake-b"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        marked = [a for a in result if "EnvGuardHumidityAllow" in a.message]
+        unmarked = [
+            a
+            for a in result
+            if a.capability == "canIntake" and "EnvGuardHumidityAllow" not in a.message
+        ]
+        assert len(marked) == 1
+        assert marked[0].action == "Increase"
+        assert len(unmarked) == 1
+        assert unmarked[0].action == "Reduce"
+
+    def test_any_exhaust_increase_keeps_guard_off(self):
+        mgr = make_manager(
+            {"canExhaust": {"state": True}, "canIntake": {"state": True}}
+        )
+        actions = [
+            make_action("canExhaust", "Reduce", message="exhaust-a"),
+            make_action("canExhaust", "Increase", message="exhaust-b"),
+            make_action("canIntake", "Increase"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        assert action_names(result) == {
+            ("canExhaust", "Reduce"),
+            ("canExhaust", "Increase"),
+            ("canIntake", "Increase"),
+        }
+
+    def test_exhaust_reduce_only_corrects_inlet_increase(self):
+        mgr = make_manager(
+            {"canExhaust": {"state": True}, "canIntake": {"state": True}}
+        )
+        actions = [
+            make_action("canExhaust", "Reduce"),
+            make_action("canIntake", "Increase"),
+            make_action("canIntake", "Reduce", message="intake-already-reduced"),
+        ]
+        result = mgr._apply_negative_pressure_guard(actions)
+
+        assert action_names(result) == {
+            ("canExhaust", "Reduce"),
+            ("canIntake", "Reduce"),
+        }

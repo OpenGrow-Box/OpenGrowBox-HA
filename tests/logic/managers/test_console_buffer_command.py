@@ -13,6 +13,7 @@ import pytest
 
 from custom_components.opengrowbox.OGBController.data.OGBDataClasses.OGBData import OGBConf
 from custom_components.opengrowbox.OGBController.data.OGBParams.OGBParams import (
+    BUFFER_KEY_BY_CLOSED_CHANNEL,
     BUFFER_KEY_BY_PERFECTION_CHANNEL,
     BUFFER_KEY_BY_TYPE,
     DEFAULT_BUFFERS,
@@ -85,6 +86,10 @@ class TestDefaults:
         assert DEFAULT_BUFFERS["humidifierBuffer"] == 5.0
         assert DEFAULT_BUFFERS["dehumidifierBuffer"] == 5.0
 
+    def test_closed_hysteresis_defaults(self):
+        assert DEFAULT_BUFFERS["closedTempHysteresis"] == 0.5
+        assert DEFAULT_BUFFERS["closedHumHysteresis"] == 2.0
+
 
 class TestListing:
     @pytest.mark.asyncio
@@ -110,6 +115,12 @@ class TestListing:
         harness.store.setDeep("controlOptionData.buffers", {})
         out = await harness.run([])
         assert "coolerBuffer" in out
+
+    @pytest.mark.asyncio
+    async def test_list_includes_closed_hysteresis(self, harness):
+        out = await harness.run([])
+        assert "closedTempHysteresis" in out
+        assert "closedHumHysteresis" in out
 
 
 class TestDampening:
@@ -163,6 +174,40 @@ class TestPerfection:
         assert buffers["vpdPerfectionTempBuffer"] == 2.0
 
 
+class TestClosed:
+    @pytest.mark.asyncio
+    async def test_set_closed_temp_hysteresis(self, harness):
+        out = await harness.run(["closed", "temp", "1.0"])
+        assert harness.store.getDeep("controlOptionData.buffers.closedTempHysteresis") == 1.0
+        assert "1.0" in out
+
+    @pytest.mark.asyncio
+    async def test_set_closed_humidity_hysteresis(self, harness):
+        await harness.run(["closed", "humidity", "3.0"])
+        assert harness.store.getDeep("controlOptionData.buffers.closedHumHysteresis") == 3.0
+
+    @pytest.mark.asyncio
+    async def test_closed_channel_aliases(self, harness):
+        await harness.run(["closed", "temperature", "0.75"])
+        assert harness.store.getDeep("controlOptionData.buffers.closedTempHysteresis") == 0.75
+        await harness.run(["closed", "hum", "2.5"])
+        assert harness.store.getDeep("controlOptionData.buffers.closedHumHysteresis") == 2.5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("channel,key", sorted(BUFFER_KEY_BY_CLOSED_CHANNEL.items()))
+    async def test_all_closed_channels_writable(self, harness, channel, key):
+        await harness.run(["closed", channel, "1.25"])
+        assert harness.store.getDeep(f"controlOptionData.buffers.{key}") == 1.25
+
+    @pytest.mark.asyncio
+    async def test_closed_is_independent_from_other_groups(self, harness):
+        await harness.run(["closed", "temp", "1.0"])
+        buffers = harness.store.getDeep("controlOptionData.buffers")
+        assert buffers["closedTempHysteresis"] == 1.0
+        assert buffers["vpdPerfectionTempBuffer"] == DEFAULT_BUFFERS["vpdPerfectionTempBuffer"]
+        assert buffers["coolerBuffer"] == DEFAULT_BUFFERS["coolerBuffer"]
+
+
 class TestValidation:
     @pytest.mark.asyncio
     async def test_unknown_scope_rejected(self, harness):
@@ -184,6 +229,20 @@ class TestValidation:
         out = await harness.run(["perfection", "bogus", "1"])
         assert harness.store.getDeep("controlOptionData.buffers.vpdPerfectionTempBuffer") == before
         assert "Unknown channel" in out
+
+    @pytest.mark.asyncio
+    async def test_unknown_closed_channel_rejected(self, harness):
+        before = harness.store.getDeep("controlOptionData.buffers.closedTempHysteresis")
+        out = await harness.run(["closed", "bogus", "1"])
+        assert harness.store.getDeep("controlOptionData.buffers.closedTempHysteresis") == before
+        assert "Unknown channel" in out
+
+    @pytest.mark.asyncio
+    async def test_negative_closed_value_rejected(self, harness):
+        before = harness.store.getDeep("controlOptionData.buffers.closedTempHysteresis")
+        out = await harness.run(["closed", "temp", "-0.5"])
+        assert harness.store.getDeep("controlOptionData.buffers.closedTempHysteresis") == before
+        assert "zero or positive" in out
 
     @pytest.mark.asyncio
     async def test_non_numeric_rejected(self, harness):
@@ -244,4 +303,5 @@ class TestRegistration:
         info = manager.commands["buffer"]
         assert "damper" in info.usage
         assert "perfection" in info.usage
+        assert "closed" in info.usage
         assert manager.commands["buffer"].examples

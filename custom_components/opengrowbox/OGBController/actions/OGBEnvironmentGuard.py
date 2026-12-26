@@ -52,6 +52,12 @@ _HUMIDITY_ALLOW_REASONS = {
 # turn the second pass into a safety override and corrupt the guard state.
 HUMIDITY_ALLOW_MARKER = "[EnvGuardHumidityAllow]"
 
+# Marker appended to every action this guard already evaluated. The guard is
+# invoked more than once per cycle (action manager + publication handler +
+# direct device events). The marker makes the later passes idempotent instead
+# of re-reading and re-writing the safety state for the same decision.
+GUARD_CHECKED_MARKER = "[EnvGuardChecked]"
+
 
 def is_humidity_allow_reason(reason: Any) -> bool:
     """Return True if this allow-reason is driven by humidity / mold hygiene."""
@@ -136,7 +142,6 @@ def _select_best_air_source(
     ambient_hum: Optional[float],
     outsite_temp: Optional[float],
     outsite_hum: Optional[float],
-    has_intake: bool,
     is_intake_action: bool,
 ) -> Tuple[Optional[float], Optional[float], str]:
     """
@@ -196,66 +201,77 @@ def _assess_risks(
         "humidity_benefit": False,
         "humidity_critical": False,
         "humidity_critical_dry": False,
+        "humidity_worsening": False,
         "humidity_mold_risk": False,
         "temp_critical": False,
     }
 
-    if indoor_temp is None or source_temp is None:
-        return risk_assessment
+    # Temperature and humidity are assessed independently. A missing humidity
+    # sensor must not disable the cold-air protection (and vice versa).
+    if indoor_temp is not None and source_temp is not None:
+        near_temp_floor = (
+            min_temp is not None and indoor_temp <= (min_temp + min_margin)
+        )
+        risk_assessment["temp_risk"] = near_temp_floor and source_temp <= (
+            indoor_temp - ambient_delta
+        )
+        risk_assessment["temp_benefit"] = (
+            max_temp is not None
+            and indoor_temp < max_temp
+            and source_temp > indoor_temp
+        )
+        risk_assessment["temp_critical"] = (
+            min_temp is not None and indoor_temp <= min_temp
+        )
 
-    if indoor_hum is None:
-        return risk_assessment
+    if indoor_hum is not None:
+        near_humidity_floor = (
+            min_hum is not None and indoor_hum <= (min_hum + humidity_margin)
+        )
+        has_source_hum = source_hum is not None
 
-    near_temp_floor = (
-        min_temp is not None and indoor_temp <= (min_temp + min_margin)
-    )
-    near_humidity_floor = (
-        min_hum is not None and indoor_hum <= (min_hum + humidity_margin)
-    )
+        risk_assessment["humidity_risk"] = (
+            near_humidity_floor
+            and has_source_hum
+            and source_hum <= (indoor_hum - humidity_delta)
+        )
 
-    risk_assessment["temp_risk"] = near_temp_floor and source_temp <= (
-        indoor_temp - ambient_delta
-    )
+        risk_assessment["humidity_benefit"] = (
+            has_source_hum
+            and max_hum is not None
+            and indoor_hum >= max_hum
+            and source_hum < indoor_hum
+        )
 
-    risk_assessment["temp_benefit"] = (
-        max_temp is not None
-        and indoor_temp < max_temp
-        and source_temp > indoor_temp
-    )
+        # Air exchange only helps a humidity emergency when the source is on the
+        # right side of the room: a drier source for a too-wet room, a more
+        # humid source for a too-dry room. Without source data we keep the old
+        # permissive behaviour.
+        risk_assessment["humidity_critical"] = (
+            max_hum is not None
+            and indoor_hum >= max_hum
+            and (source_hum is None or source_hum <= indoor_hum)
+        )
 
-    has_source_hum = source_hum is not None
-    risk_assessment["humidity_risk"] = (
-        near_humidity_floor and has_source_hum and source_hum <= (indoor_hum - humidity_delta)
-    )
+        risk_assessment["humidity_critical_dry"] = (
+            min_hum is not None
+            and indoor_hum <= min_hum
+            and (source_hum is None or source_hum >= indoor_hum)
+        )
 
-    risk_assessment["humidity_benefit"] = (
-        source_hum is not None
-        and max_hum is not None
-        and indoor_hum >= max_hum
-        and source_hum < indoor_hum
-    )
+        # Too wet and the source is even wetter: air exchange would make the
+        # room worse. This is the mirror image of humidity_risk for a too-wet
+        # room and must block before any generic "no risk" allow.
+        risk_assessment["humidity_worsening"] = (
+            max_hum is not None
+            and indoor_hum >= max_hum
+            and has_source_hum
+            and source_hum > indoor_hum
+        )
 
-    risk_assessment["humidity_critical"] = (
-        indoor_hum is not None
-        and max_hum is not None
-        and indoor_hum >= max_hum
-    )
-
-    risk_assessment["humidity_critical_dry"] = (
-        indoor_hum is not None
-        and min_hum is not None
-        and indoor_hum <= min_hum
-    )
-
-    # Absolute hygiene limit - independent of max_hum, so it also fires when the
-    # user configured a permissive maxHumidity above MOLD_RISK_HUMIDITY.
-    risk_assessment["humidity_mold_risk"] = (
-        indoor_hum is not None and indoor_hum >= MOLD_RISK_HUMIDITY
-    )
-
-    risk_assessment["temp_critical"] = (
-        min_temp is not None and indoor_temp <= min_temp
-    )
+        # Absolute hygiene limit - independent of max_hum, so it also fires when
+        # the user configured a permissive maxHumidity above MOLD_RISK_HUMIDITY.
+        risk_assessment["humidity_mold_risk"] = indoor_hum >= MOLD_RISK_HUMIDITY
 
     return risk_assessment
 
@@ -267,14 +283,15 @@ def _decide_priority(
     Decide whether to allow or block air exchange based on risk assessment.
 
     Priority hierarchy:
-    1. humidity_critical (>= maxHumidity) → ALLOW (override everything, mold prevention)
-    2. humidity_critical_dry (<= minHumidity) → ALLOW (need to add humidity)
+    1. humidity_critical (>= maxHumidity, source not wetter) → ALLOW (mold prevention)
+    2. humidity_critical_dry (<= minHumidity, source not drier) → ALLOW (add humidity)
     3. humidity_mold_risk (>= MOLD_RISK_HUMIDITY) → ALLOW (absolute hygiene limit)
     4. humidity_benefit (>= maxHumidity with drier source) → ALLOW (need to dry out)
-    5. temp_benefit (warm air needed) → ALLOW
-    6. temp_risk (too cold, source colder) → BLOCK
-    7. humidity_risk (too dry, source drier) → BLOCK
-    8. No risk → ALLOW
+    5. humidity_worsening (>= maxHumidity with wetter source) → BLOCK
+    6. temp_benefit (warm air needed) → ALLOW
+    7. temp_risk (too cold, source colder) → BLOCK
+    8. humidity_risk (too dry, source drier) → BLOCK
+    9. No risk → ALLOW
 
     Returns: (should_allow, reason, priority_level)
     """
@@ -290,6 +307,9 @@ def _decide_priority(
     if risks.get("humidity_benefit"):
         return True, "humidity_benefit_drying_needed", "high"
 
+    if risks.get("humidity_worsening"):
+        return False, "humidity_source_wetter", "high"
+
     if risks.get("temp_benefit"):
         return True, "temp_benefit_warming_needed", "high"
 
@@ -301,66 +321,6 @@ def _decide_priority(
 
     return True, "no_risk_detected", "low"
 
-
-def _evaluate_intake_source(
-    indoor_temp: Optional[float],
-    indoor_hum: Optional[float],
-    ambient_temp: Optional[float],
-    ambient_hum: Optional[float],
-    outsite_temp: Optional[float],
-    outsite_hum: Optional[float],
-    config: Dict[str, float],
-) -> Tuple[bool, str, Dict[str, Any]]:
-    """
-    Evaluate which source is better for intake fan specifically.
-
-    If outsite is available, compare both sources and choose the better one
-    based on current needs.
-    """
-    has_outsite = outsite_temp is not None and outsite_hum is not None
-    has_ambient = ambient_temp is not None and ambient_hum is not None
-
-    if not has_outsite and not has_ambient:
-        return True, "no_source_available", {}
-
-    if has_outsite:
-        outsite_risks = _assess_risks(
-            indoor_temp, indoor_hum, outsite_temp, outsite_hum,
-            None, None, None, None, config
-        )
-        should_allow_outsite, outsite_reason, _ = _decide_priority(
-            outsite_risks, indoor_hum, None
-        )
-
-        if has_ambient:
-            ambient_risks = _assess_risks(
-                indoor_temp, indoor_hum, ambient_temp, ambient_hum,
-                None, None, None, None, config
-            )
-            should_allow_ambient, ambient_reason, _ = _decide_priority(
-                ambient_risks, indoor_hum, None
-            )
-
-            if should_allow_outsite and not should_allow_ambient:
-                return True, f"outsite_better_than_ambient", {"source": "outsite", **outsite_risks}
-            elif not should_allow_outsite and should_allow_ambient:
-                return False, f"ambient_better_than_outsite", {"source": "ambient", **ambient_risks}
-            elif should_allow_outsite:
-                return True, "both_sources_allow_outsite_preferred", {"source": "outsite", **outsite_risks}
-            else:
-                return False, "both_sources_blocked", {"outsite_risks": outsite_risks, "ambient_risks": ambient_risks}
-
-        return should_allow_outsite, outsite_reason, {"source": "outsite", **outsite_risks}
-
-    if has_ambient:
-        ambient_risks = _assess_risks(
-            indoor_temp, indoor_hum, ambient_temp, ambient_hum,
-            None, None, None, None, config
-        )
-        should_allow, reason, priority = _decide_priority(ambient_risks, indoor_hum, None)
-        return should_allow, reason, {"source": "ambient", **ambient_risks}
-
-    return True, "no_risk", {}
 
 
 def evaluate_environment_guard(
@@ -400,9 +360,33 @@ def evaluate_environment_guard(
     state_path = "safety.environmentGuard"
     state = data_store.getDeep(state_path) or {}
 
-    blocked_count = int(state.get("blockedCount", 0) or 0)
-    window_start = _to_float(state.get("windowStart"))
-    lock_until = _to_float(state.get("lockUntil"))
+    locks = dict(state.get("locks") or {})
+    lock_reasons = dict(state.get("lockReasons") or {})
+    blocked_counts = dict(state.get("blockedCounts") or {})
+    window_starts = dict(state.get("windowStarts") or {})
+
+    # Migration from the old single room-wide lock. The legacy values are
+    # adopted for the first capability that is evaluated; afterwards every
+    # capability keeps its own lock/counter so a cold-air block for the exhaust
+    # can never freeze an unrelated warm-air intake.
+    legacy_lock = _to_float(state.get("lockUntil"))
+    legacy_lock_capability = state.get("lockCapability")
+    if legacy_lock is not None and not locks:
+        if legacy_lock_capability in (None, capability):
+            locks[capability] = legacy_lock
+            lock_reasons.setdefault(
+                capability,
+                state.get("lockReason") or state.get("lastReason") or "",
+            )
+    if not blocked_counts:
+        blocked_counts[capability] = int(state.get("blockedCount", 0) or 0)
+    if not window_starts:
+        window_starts[capability] = _to_float(state.get("windowStart"))
+
+    blocked_count = int(blocked_counts.get(capability, 0) or 0)
+    window_start = _to_float(window_starts.get(capability))
+    lock_until = _to_float(locks.get(capability))
+    lock_reason = str(lock_reasons.get(capability, "") or "")
 
     window_seconds = max(60.0, config.get("window_minutes", 30.0) * 60.0)
     lock_seconds = max(60.0, config.get("lock_minutes", 60.0) * 60.0)
@@ -435,15 +419,13 @@ def evaluate_environment_guard(
     outsite_temp = _to_float(tent_data.get("OutsiteTemp"))
     outsite_hum = _to_float(tent_data.get("OutsiteHum"))
 
-    capabilities = data_store.get("capabilities") or {}
-    has_intake = capabilities.get("canIntake", {}).get("state", False)
     is_intake_action = capability == "canIntake"
 
     selected_temp, selected_hum, source_name = _select_best_air_source(
         indoor_temp, indoor_hum,
         ambient_temp, ambient_hum,
         outsite_temp, outsite_hum,
-        has_intake, is_intake_action
+        is_intake_action,
     )
 
     risks = _assess_risks(
@@ -451,52 +433,101 @@ def evaluate_environment_guard(
         selected_temp, selected_hum,
         max_temp, max_hum,
         min_temp, min_hum,
-        config
+        config,
     )
 
-    should_allow, reason, priority_level = _decide_priority(risks, indoor_hum, max_hum, min_hum)
+    should_allow, reason, priority_level = _decide_priority(
+        risks, indoor_hum, max_hum, min_hum
+    )
+
+    def _store_state(last_decision, last_reason, extra=None):
+        if lock_until is None:
+            locks.pop(capability, None)
+            lock_reasons.pop(capability, None)
+        else:
+            locks[capability] = lock_until
+            lock_reasons[capability] = lock_reason
+        blocked_counts[capability] = blocked_count
+        window_starts[capability] = window_start
+        payload = {
+            "locks": locks,
+            "lockReasons": lock_reasons,
+            "blockedCounts": blocked_counts,
+            "windowStarts": window_starts,
+            "blockedCount": blocked_count,
+            "windowStart": window_start,
+            "lockUntil": lock_until,
+            "lockCapability": capability if lock_until is not None else None,
+            "lockReason": lock_reason if lock_until is not None else None,
+            "lastDecision": last_decision,
+            "lastReason": last_reason,
+            "lastSource": source,
+            "lastUpdate": now,
+            "selectedSource": source_name,
+            "selectedTemp": selected_temp,
+            "selectedHum": selected_hum,
+        }
+        if extra:
+            payload.update(extra)
+        state.update(payload)
+        data_store.setDeep(state_path, state)
 
     lock_active = lock_until is not None and now < lock_until
+    if lock_until is not None and not lock_active:
+        # Expired lock - drop it so it cannot leak into the next block window.
+        lock_until = None
+        lock_reason = ""
+        locks.pop(capability, None)
+        lock_reasons.pop(capability, None)
+
     # A humidity driven allow-reason makes an active temperature lock obsolete:
     # the lock exists to preserve heat, but humidity pressure must win.
     humidity_forces_unlock = reason in _HUMIDITY_ALLOW_REASONS
-    if lock_active and should_allow and humidity_forces_unlock:
-        lock_active = False
-        lock_until = None
-        blocked_count = 0
-        window_start = None
-    elif (
-        lock_active
-        and should_allow
-        and selected_temp is not None
-        and min_temp is not None
-    ):
-        unlock_margin = config.get("unlock_margin", 1.2)
-        can_unlock = selected_temp >= (indoor_temp - max(0.4, config.get("ambient_delta", 1.2) / 2.0)) and indoor_temp > (min_temp + unlock_margin)
-        if can_unlock:
+    if lock_active and should_allow:
+        unlock = False
+        if humidity_forces_unlock:
+            unlock = True
+        elif "humidity" in lock_reason.lower() and not (
+            risks.get("humidity_risk") or risks.get("humidity_worsening")
+        ):
+            # A lock created by a humidity block is obsolete as soon as the
+            # source no longer works against the room humidity.
+            unlock = True
+        elif (
+            selected_temp is not None
+            and indoor_temp is not None
+            and min_temp is not None
+            and not risks.get("temp_risk")
+        ):
+            unlock_margin = config.get("unlock_margin", 1.2)
+            can_unlock = (
+                selected_temp
+                >= indoor_temp - max(0.4, config.get("ambient_delta", 1.2) / 2.0)
+                and indoor_temp > (min_temp + unlock_margin)
+            )
+            if can_unlock:
+                unlock = True
+        if unlock:
             lock_active = False
             lock_until = None
+            lock_reason = ""
             blocked_count = 0
             window_start = None
+            locks.pop(capability, None)
+            lock_reasons.pop(capability, None)
 
     if lock_active:
-        state.update(
+        _store_state(
+            "blocked_lock",
+            "lock_active",
             {
-                "blockedCount": blocked_count,
-                "windowStart": window_start,
+                "activeLockReason": lock_reason,
                 "lockUntil": lock_until,
-                "lastDecision": "blocked_lock",
-                "lastReason": "lock_active",
-                "lastSource": source,
-                "lastUpdate": now,
-                "selectedSource": source_name,
-                "selectedTemp": selected_temp,
-                "selectedHum": selected_hum,
-            }
+            },
         )
-        data_store.setDeep(state_path, state)
         return True, {
             "reason": "lock_active",
+            "lockReason": lock_reason,
             "lockUntil": lock_until,
             "source": source,
             "selectedSource": source_name,
@@ -510,29 +541,22 @@ def evaluate_environment_guard(
         blocked_count += 1
         if blocked_count >= 2:
             lock_until = now + lock_seconds
+            lock_reason = reason
 
-        state.update(
+        _store_state(
+            "blocked",
+            reason,
             {
-                "blockedCount": blocked_count,
-                "windowStart": window_start,
-                "lockUntil": lock_until,
-                "lastDecision": "blocked",
-                "lastReason": reason,
-                "lastSource": source,
-                "lastUpdate": now,
-                "selectedSource": source_name,
-                "selectedTemp": selected_temp,
-                "selectedHum": selected_hum,
                 "priority": priority_level,
                 "risks": {k: v for k, v in risks.items() if v},
-            }
+            },
         )
-        data_store.setDeep(state_path, state)
 
         return True, {
             "reason": reason,
             "blockedCount": blocked_count,
             "lockUntil": lock_until,
+            "lockReason": lock_reason if lock_until is not None else None,
             "selectedSource": source_name,
             "selectedTemp": selected_temp,
             "selectedHum": selected_hum,
@@ -550,23 +574,14 @@ def evaluate_environment_guard(
         blocked_count = 0
         window_start = None
 
-    state.update(
+    _store_state(
+        "allowed",
+        reason,
         {
-            "blockedCount": blocked_count,
-            "windowStart": window_start,
-            "lockUntil": lock_until,
-            "lastDecision": "allowed",
-            "lastReason": reason,
-            "lastSource": source,
-            "lastUpdate": now,
-            "selectedSource": source_name,
-            "selectedTemp": selected_temp,
-            "selectedHum": selected_hum,
             "priority": priority_level,
             "risks": {k: v for k, v in risks.items() if v},
-        }
+        },
     )
-    data_store.setDeep(state_path, state)
 
     return False, {
         "reason": reason,

@@ -43,7 +43,7 @@ General behaviour:
 | `get_tentdata` | Shows current `tentData` and VPD values | `get_tentdata` |
 **Control Tuning** |||
 | `gcd` | Sets or shows the global cooldown for a device capability | `gcd <capability> <minutes>` |
-| `buffer` | Shows or sets hysteresis buffers | `buffer [damper <type> <value> \| perfection <temp\|humidity> <value>]` |
+| `buffer` | Shows or sets hysteresis buffers | `buffer [damper <type> <value> \| perfection <temp\|humidity> <value> \| closed <temp\|humidity> <value>]` |
 | `lift` | Shows or sets the Lift actuator configuration | `lift [<key> <value> \| reset]` |
 **Capability Calibration** |||
 | `cap_calibrate` | Starts capability calibration | `cap_calibrate <capability>` |
@@ -130,7 +130,7 @@ applies and persists them.
 
 ### `buffer` — Hysteresis Buffers
 
-Inspect and change the hysteresis buffers, in both buffer groups.
+Inspect and change the hysteresis buffers, in all three buffer groups.
 
 ```bash
 buffer                        # list all buffers with current values
@@ -143,10 +143,14 @@ buffer damper dehumidifier 6  # dampening buffer for the dehumidifier
 
 buffer perfection temp 2.0      # VPD Perfection temperature bounds buffer
 buffer perfection humidity 4.0  # VPD Perfection humidity bounds buffer
+buffer perfection stop 0.02     # VPD Perfection/Target stop hysteresis (kPa)
+
+buffer closed temp 0.5          # Closed Environment temperature stop hysteresis
+buffer closed humidity 2.0      # Closed Environment humidity stop hysteresis
 ```
 
 `<channel>` also accepts the aliases `temperature` for `temp` and `hum` for
-`humidity`. Input is case-insensitive.
+`humidity`; `perfection` additionally accepts `stop`. Input is case-insensitive.
 
 **Dampening buffers** (`controlOptionData.buffers`) prevent a device from
 *starting* too close to the opposite limit:
@@ -166,9 +170,29 @@ physical limit is reached:
 | `vpdPerfectionTempBuffer` | Temperature bounds (°C) | `1.5` |
 | `vpdPerfectionHumBuffer` | Humidity bounds (%RH) | `3.0` |
 
+**VPD stop hysteresis** keeps a running VPD correction alive until VPD has
+crossed back into the target band by this offset. It prevents start/stop
+oscillation at the band edge:
+
+| Key | Applies to | Default |
+|-----|-----------|---------|
+| `vpdStopHysteresis` | VPD Perfection and VPD Target stop band (kPa) | `0.02` |
+
+**Closed Environment hysteresis** keeps a device running after it has started,
+until the value has crossed back inside the band by the configured offset. Only
+then is the device explicitly stopped:
+
+| Key | Applies to | Default |
+|-----|-----------|---------|
+| `closedTempHysteresis` | Temperature stop band (°C) | `0.5` |
+| `closedHumHysteresis` | Humidity stop band (%RH) | `2.0` |
+
 ```text
 $ buffer damper cooler 1.5
 ✅ Buffer 'coolerBuffer' (damper cooler) set: 2.0 → 1.5
+
+$ buffer closed temp 0.5
+✅ Buffer 'closedTempHysteresis' (closed temp) set: 0.5 → 0.5
 
 $ buffer damper bogus 1
 ⚠️ Unknown type: 'bogus'
@@ -178,9 +202,10 @@ $ buffer damper cooler -1
 ⚠️ Buffer value must be zero or positive.
 ```
 
-Both reader stages (`OGBDampeningActions`, `OGBVPDActions`) fetch the values
-from the datastore on every control cycle, so changes apply immediately — no
-restart and no reload. Defaults live once in `DEFAULT_BUFFERS` (`OGBParams.py`).
+All reader stages (`OGBDampeningActions`, `OGBVPDActions`, `ClosedActions`) fetch
+the values from the datastore on every control cycle, so changes apply
+immediately — no restart and no reload. Defaults live once in `DEFAULT_BUFFERS`
+(`OGBParams.py`).
 
 See also [Configuration → Hysteresis Buffers](configuration/CONFIGURATION.md#hysteresis-buffers).
 

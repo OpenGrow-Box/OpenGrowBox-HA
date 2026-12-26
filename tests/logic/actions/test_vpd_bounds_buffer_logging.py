@@ -137,13 +137,36 @@ class TestNoHardcodedBuffer:
     def test_wider_temp_buffer_triggers_earlier(self):
         """A wider buffer must fire the action at a lower temperature."""
         buffers = dict(DEFAULT_BUFFERS)
+        buffers["vpdPerfectionTempBuffer"] = 2.0
+        vpd, _ = make_actions(26.2, 60.0, buffers=buffers)
+        result = vpd._add_bounds_correction_actions([], caps(canCool={"state": True}))
+
+        msg = getattr(find(result, "canCool")[0], "message")
+        assert "26.2 > 25.0" in msg, msg
+        assert "buffer=2.0" in msg, msg
+
+    def test_buffer_wider_than_half_band_is_clamped(self):
+        """A buffer > half the band would invert the thresholds, so clamp it."""
+        buffers = dict(DEFAULT_BUFFERS)
         buffers["vpdPerfectionTempBuffer"] = 3.0
         vpd, _ = make_actions(26.2, 60.0, buffers=buffers)
         result = vpd._add_bounds_correction_actions([], caps(canCool={"state": True}))
 
         msg = getattr(find(result, "canCool")[0], "message")
-        assert "26.2 > 24.0" in msg, msg
-        assert "buffer=3.0" in msg, msg
+        assert "26.2 > 25.0" in msg, msg
+        assert "buffer=2.0" in msg, msg
+
+    def test_hum_buffer_wider_than_half_band_is_clamped(self):
+        buffers = dict(DEFAULT_BUFFERS)
+        buffers["vpdPerfectionHumBuffer"] = 10.0
+        vpd, _ = make_actions(25.0, 68.0, max_hum=70.0, buffers=buffers)
+        result = vpd._add_bounds_correction_actions(
+            [], caps(canDehumidify={"state": True})
+        )
+
+        msg = getattr(find(result, "canDehumidify")[0], "message")
+        assert "68.0 > 62.5" in msg, msg
+        assert "buffer=7.5" in msg, msg
 
     def test_custom_hum_buffer_changes_threshold(self):
         buffers = dict(DEFAULT_BUFFERS)

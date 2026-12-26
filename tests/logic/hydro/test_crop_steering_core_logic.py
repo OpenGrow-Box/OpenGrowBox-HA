@@ -1268,6 +1268,76 @@ async def test_max_runtime_guard_stops_and_notifies():
     assert len(manager.notificator.criticals) == 1
 
 
+def test_manual_shot_window_resets_runtime_without_losing_ineffective_tracking():
+    manager = _cs_manager_with_failsafe()
+    manager._irrigation_total_seconds = 314.0
+    manager._irrigation_shot_count = 4
+    manager._last_irrigation_vwc = 50.0
+    manager._failsafe_stop = {"reason": "max_runtime", "source": "manual"}
+
+    manager._prepare_manual_irrigation_window()
+
+    assert manager._irrigation_total_seconds == 0.0
+    assert manager._failsafe_stop is None
+    assert manager._irrigation_shot_count == 4
+    assert manager._last_irrigation_vwc == 50.0
+
+
+@pytest.mark.asyncio
+async def test_manual_cycle_clears_latch_when_condition_is_safe():
+    manager = _manual_cycle_manager(mode="Manual")
+    manager._init_failsafe_state()
+    manager._failsafe_stop = {"reason": "max_runtime", "source": "manual"}
+    manager.data_store.setDeep("CropSteering.lastIrrigationTime", None)
+    manager.data_store.setDeep("CropSteering.shotCounter", 0)
+
+    await _run_manual_cycle_once(manager, "p1")
+
+    assert manager._failsafe_stop is None
+    assert manager._irrigate_calls
+
+
+@pytest.mark.asyncio
+async def test_manual_transition_fifth_shot_not_blocked_by_stale_runtime_latch():
+    manager = _manual_cycle_manager(
+        mode="Manual-Transition",
+        initial={
+            "isPlantDay": {"islightON": True},
+            "CropSteering": {
+                "CropPhase": "p1",
+                "ActiveMode": "Manual-Transition",
+                "Substrate": {
+                    "p1": {
+                        "Shot_Intervall": "17",
+                        "Shot_Duration_Sec": "157",
+                        "Shot_Sum": "11",
+                        "VWC_Target": "65",
+                        "VWC_Max": "65",
+                        "VWC_Min": "30",
+                    }
+                },
+            },
+        },
+    )
+    del manager._evaluate_failsafe_condition
+    manager._init_failsafe_state()
+    manager._irrigation_total_seconds = 157.0
+    manager._irrigation_shot_count = 4
+    manager._last_irrigation_vwc = 50.0
+    manager._failsafe_stop = {"reason": "max_runtime", "source": "manual"}
+    manager.data_store.setDeep(
+        "CropSteering.lastIrrigationTime", datetime.now() - timedelta(minutes=17)
+    )
+    manager.data_store.setDeep("CropSteering.shotCounter", 4)
+
+    await _run_manual_cycle_once(manager, "p1")
+
+    assert len(manager._irrigate_calls) == 1
+    assert manager._irrigate_calls[0]["duration"] == 157
+    assert manager._failsafe_stop is None
+    assert manager._irrigation_total_seconds == 0.0
+
+
 @pytest.mark.asyncio
 async def test_manual_non_critical_failsafe_warns_but_does_not_block():
     """In Manual mode non-critical guards must warn once (cooldown) and NOT block irrigation."""
